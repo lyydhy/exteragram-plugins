@@ -1,0 +1,588 @@
+"""Continuous horizontal seek gesture for the fullscreen exteraGram video player."""
+
+from base_plugin import BasePlugin, MethodHook
+from hook_utils import find_class, get_private_field, get_static_private_field
+from android_utils import OnClickListener, run_on_ui_thread
+from ui.settings import Switch
+
+
+__id__ = "video_gesture_seek"
+__name__ = "Video Gesture Seek"
+__description__ = "Swipe horizontally on a fullscreen video to continuously scrub its playback position"
+__author__ = "lyydhy"
+__version__ = "0.2.0"
+__category__ = "media"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+
+# MotionEvent action constants.
+ACTION_DOWN = 0
+ACTION_UP = 1
+ACTION_MOVE = 2
+ACTION_CANCEL = 3
+
+# Gesture tuning constants.
+MIN_DRAG_SLOP_DP = 24
+MIN_HORIZONTAL_RATIO = 1.15
+FULL_WIDTH_SCRUB_MS = 60_000
+SEEK_THROTTLE_SECONDS = 0.05
+# Stable identity for the item added to the native video settings menu.
+MENU_ITEM_ID = 0x564753
+MENU_ITEM_TAG = "video_gesture_seek_menu"
+
+
+def _class_name(obj):
+    """Return a lowercase Java class name for cheap type checks."""
+    try:
+        return str(obj.getClass().getName()).lower()
+    except Exception:
+        return ""
+
+
+def _call_first(obj, names, *args):
+    """Call the first available Java method, returning None on failure."""
+    for name in names:
+        try:
+            method = getattr(obj, name, None)
+            if method is not None:
+                return method(*args)
+        except Exception:
+            pass
+    return None
+
+
+def _number(value, default=0):
+    """Convert Java numeric values to Python ints defensively."""
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _menu_icon(context):
+    """Resolve an existing exteraGram drawable for the menu item icon."""
+    try:
+        resources = _call_first(context, ("getResources",))
+        package_name = _call_first(context, ("getPackageName",))
+        for name in ("video_settings", "media_settings", "menu_video_loop"):
+            value = _number(_call_first(resources, ("getIdentifier",), name, "drawable", package_name))
+            if value > 0:
+                return value
+    except Exception:
+        pass
+    try:
+        drawable_class = _safe_find_class("org.telegram.messenger.R$drawable")
+        for name in ("video_settings", "media_settings", "menu_video_loop"):
+            value = _number(get_static_private_field(drawable_class, name))
+            if value > 0:
+                return value
+    except Exception:
+        pass
+    return 0
+
+
+def _safe_find_class(name):
+    """Find an optional Java class without failing plugin load."""
+    try:
+        return find_class(name)
+    except Exception:
+        return None
+
+
+class TouchHook(MethodHook):
+    """Forward video touch events to the plugin before the app handles them."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def before_hooked_method(self, param):
+        self.plugin.handle_touch(param)
+
+
+class PhotoReadyHook(MethodHook):
+    """Refresh the cached PhotoViewer/player references after UI setup."""
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        self.plugin.photo_ready(getattr(param, "thisObject", None))
+
+
+class VideoGestureSeekPlugin(BasePlugin):
+    """Implement fullscreen horizontal dragging, time preview, and a menu toggle."""
+    def __init__(self):
+        super().__init__()
+        self.unhooks = []
+        self.photo_viewer = None
+        self.player = None
+        # Per-touch state used to turn one horizontal drag into one seek gesture.
+        self.active_pointer_id = -1
+        self.down_x = 0.0
+        self.down_y = 0.0
+        self.drag_started = False
+        self.base_position_ms = 0
+        self.last_seek_at = 0.0
+        self.enabled = True
+        self.preview = None
+        self.menu_toggle = None
+        # Prevent an older delayed hide from hiding a newer drag preview.
+        self.preview_generation = 0
+
+    def on_plugin_load(self):
+        # Hook the fullscreen viewer touch path and cache an existing instance.
+        self.enabled = bool(self.get_setting("enabled", True))
+        targets = (
+            ("org.telegram.ui.PhotoViewer", "onTouchEvent"),
+            ("org.telegram.ui.PhotoViewer$PhotoViewerWindowView", "onTouchEvent"),
+        )
+        for class_name, method_name in targets:
+            clazz = _safe_find_class(class_name)
+            if clazz is None:
+                self.log("video_gesture_seek: missing class %s" % class_name)
+                continue
+            try:
+                handles = self.hook_all_methods(
+                    clazz,
+                    method_name,
+                    xposed_hook=TouchHook(self),
+                    priority=1000,
+                )
+            except Exception as exc:
+                self.log("video_gesture_seek: hook failed %s.%s: %s" % (class_name, method_name, exc))
+                continue
+            if handles:
+                self.unhooks.extend(handles)
+                self.log("video_gesture_seek: hooked %s.%s" % (class_name, method_name))
+
+        photo_class = _safe_find_class("org.telegram.ui.PhotoViewer")
+        if photo_class is not None:
+            for method_name in ("setParentActivity", "preparePlayer"):
+                try:
+                    handles = self.hook_all_methods(
+                        photo_class,
+                        method_name,
+                        xposed_hook=PhotoReadyHook(self),
+                    )
+                    if handles:
+                        self.unhooks.extend(handles)
+                except Exception as exc:
+                    self.log("video_gesture_seek: ready hook failed %s: %s" % (method_name, exc))
+
+            current = _call_first(photo_class, ("getInstance",))
+            if current is not None:
+                self.photo_ready(current)
+
+    def on_plugin_unload(self):
+        for handle in self.unhooks:
+            try:
+                self.unhook_method(handle)
+            except Exception:
+                pass
+        self.unhooks = []
+        self.remove_ui()
+
+    def create_settings(self):
+        # Keep the same toggle available in the plugin settings screen.
+        return [
+            Switch(
+                key="enabled",
+                text="启用全屏视频手势拖动",
+                default=True,
+                subtext="左右拖动视频画面连续调整播放进度",
+                on_change=self.set_enabled,
+            )
+        ]
+
+    def set_enabled(self, value):
+        self.enabled = bool(value)
+        self.set_setting("enabled", self.enabled)
+        self.update_toggle_button()
+        if not self.enabled:
+            self.reset_drag()
+            self.hide_preview()
+
+    def toggle_from_menu(self, view=None):
+        self.set_enabled(not self.enabled)
+        video_item = get_private_field(self.photo_viewer, "videoItem") if self.photo_viewer is not None else None
+        _call_first(video_item, ("closeSubMenu", "closeMenu"))
+
+    def photo_ready(self, obj):
+        self.photo_viewer = self.resolve_photo_viewer(obj)
+        self.player = self.find_player(self.photo_viewer)
+        self.schedule_ui(100)
+        self.schedule_ui(800)
+
+    def handle_touch(self, param):
+        # Track one finger, turn a horizontal drag into continuous seeking, and
+        # consume the gesture so PhotoViewer does not switch media.
+        try:
+            args = getattr(param, "args", None)
+            if not args:
+                return
+            event = args[0]
+            action = int(event.getActionMasked())
+
+            if action == ACTION_DOWN:
+                self.reset_drag()
+                self.hide_preview()
+                self.photo_viewer = self.resolve_photo_viewer(getattr(param, "thisObject", None))
+                self.player = self.find_player(self.photo_viewer)
+                self.schedule_ui(0)
+                if not self.enabled:
+                    return
+                if self.player is None or int(event.getPointerCount()) > 1:
+                    return
+                self.active_pointer_id = int(event.getPointerId(0))
+                self.down_x = float(event.getX())
+                self.down_y = float(event.getY())
+                return
+
+            if not self.enabled or self.active_pointer_id < 0 or self.player is None:
+                return
+
+            pointer_index = int(event.findPointerIndex(self.active_pointer_id))
+            if pointer_index < 0:
+                self.reset_drag()
+                return
+
+            x = float(event.getX(pointer_index))
+            y = float(event.getY(pointer_index))
+            dx = x - self.down_x
+            dy = y - self.down_y
+
+            if not self.drag_started and action == ACTION_MOVE:
+                slop = self.touch_slop_px()
+                if abs(dx) < slop or abs(dx) < abs(dy) * MIN_HORIZONTAL_RATIO:
+                    return
+                self.base_position_ms = max(0, _number(_call_first(self.player, ("getCurrentPosition",))))
+                self.drag_started = True
+                duration = max(0, _number(_call_first(self.player, ("getDuration",))))
+                self.show_preview(self.base_position_ms, duration)
+
+            if not self.drag_started:
+                return
+
+            if action == ACTION_MOVE:
+                self.seek_from_drag(dx)
+            elif action in (ACTION_UP, ACTION_CANCEL):
+                self.seek_from_drag(dx)
+                self.schedule_hide_preview()
+                self.reset_drag()
+
+            param.setResult(True)
+        except Exception as exc:
+            self.log("video_gesture_seek: touch error: %s" % exc)
+            self.reset_drag()
+
+    def find_player(self, photo_viewer):
+        if photo_viewer is None:
+            return None
+        for field_name in ("videoPlayer", "player", "exoPlayer", "internalPlayer"):
+            try:
+                value = get_private_field(photo_viewer, field_name)
+            except Exception:
+                continue
+            if value is not None:
+                return value
+        return None
+
+    def resolve_photo_viewer(self, obj):
+        if obj is None:
+            return self.photo_viewer
+        if self._is_outer_photo_viewer(obj):
+            return obj
+        for field_name in ("this$0", "mListener", "photoViewer", "outerThis"):
+            try:
+                value = get_private_field(obj, field_name)
+            except Exception:
+                continue
+            if value is not None and self._is_outer_photo_viewer(value):
+                return value
+        return self.photo_viewer
+
+    @staticmethod
+    def _is_outer_photo_viewer(obj):
+        name = _class_name(obj)
+        return name == "org.telegram.ui.photoviewer" or name.endswith(".photoviewer")
+
+    def seek_from_drag(self, dx):
+        # Map drag distance to a bounded playback position and throttle seeks.
+        now = self.monotonic()
+        if now - self.last_seek_at < SEEK_THROTTLE_SECONDS:
+            return
+        self.last_seek_at = now
+
+        width = self.gesture_width()
+        if width <= 0:
+            return
+        duration = max(0, _number(_call_first(self.player, ("getDuration",))))
+        scrub_range = duration if duration > 0 else FULL_WIDTH_SCRUB_MS
+        target = self.base_position_ms + int((dx / float(width)) * scrub_range)
+        target = max(0, min(target, duration) if duration > 0 else target)
+        self.show_preview(target, duration)
+        _call_first(self.player, ("seekTo",), target)
+
+    def ensure_ui(self):
+        # Add the transient time preview and one persistent menu toggle.
+        if self.photo_viewer is None:
+            return
+        try:
+            from android.graphics import Color
+            from android.view import Gravity
+            from android.widget import FrameLayout, TextView
+
+            container = self.get_overlay_parent()
+            if container is None:
+                return
+            context = container.getContext()
+            density = self.display_density()
+            pad = int(10 * density)
+
+            if self.preview is None:
+                preview = TextView(context)
+                preview.setTextColor(Color.WHITE)
+                preview.setBackgroundColor(Color.argb(205, 0, 0, 0))
+                preview.setTextSize(16)
+                preview.setPadding(pad, int(7 * density), pad, int(7 * density))
+                preview.setGravity(Gravity.CENTER)
+                preview.setSingleLine(True)
+                preview.setClickable(False)
+                preview.setFocusable(False)
+                preview.setVisibility(8)
+                preview_params = FrameLayout.LayoutParams(-2, -2, Gravity.CENTER)
+                container.addView(preview, preview_params)
+                self.preview = preview
+
+            self.ensure_menu_toggle()
+
+            if self.preview is not None:
+                self.preview.bringToFront()
+            try:
+                container.requestLayout()
+                container.invalidate()
+            except Exception:
+                pass
+        except Exception as exc:
+            self.log("video_gesture_seek: UI error: %s" % exc)
+
+    def ensure_menu_toggle(self):
+        # Reuse the video settings menu item so the control stays native-looking.
+        if self.menu_toggle is not None or self.photo_viewer is None:
+            return
+        try:
+            video_item = get_private_field(self.photo_viewer, "videoItem")
+            if video_item is None:
+                return
+            context = _call_first(video_item, ("getContext",))
+            icon = _menu_icon(context)
+            popup = _call_first(video_item, ("getPopupLayout",))
+            item = self._find_menu_item(popup)
+            if item is None:
+                label = "手势 " + ("ON" if self.enabled else "OFF")
+                item = _call_first(video_item, ("addSubItem",), MENU_ITEM_ID, icon, label)
+            if item is None:
+                return
+            _call_first(item, ("setTag",), MENU_ITEM_TAG)
+            _call_first(item, ("makeCheckView",), 2)
+            if icon > 0:
+                _call_first(item, ("setTextAndIcon",), "手势 " + ("ON" if self.enabled else "OFF"), icon)
+            _call_first(item, ("setColors",), -1, -1)
+            _call_first(item, ("setTextColor",), -1)
+            _call_first(item, ("setIconColor",), -1)
+            _call_first(item, ("setSelectorColor",), 0x0FFFFFFF)
+            _call_first(item, ("setSubtext",), "开启后左右拖动连续调进度")
+            _call_first(item, ("setChecked",), self.enabled)
+            _call_first(item, ("setOnClickListener",), OnClickListener(self.toggle_from_menu))
+            self.menu_toggle = item
+            self.update_toggle_button()
+            self._remove_duplicate_menu_items(popup, item)
+            self.log("video_gesture_seek: settings menu item added")
+        except Exception as exc:
+            self.log("video_gesture_seek: menu UI error: %s" % exc)
+
+    def _find_menu_item(self, root):
+        """Find a previously created menu item across the popup view tree."""
+        if root is None:
+            return None
+        try:
+            tagged = _call_first(root, ("findViewWithTag",), MENU_ITEM_TAG)
+            if tagged is not None:
+                return tagged
+            count = _number(_call_first(root, ("getChildCount",)))
+            for index in range(count):
+                child = _call_first(root, ("getChildAt",), index)
+                text = _call_first(_call_first(child, ("getTextView",)), ("getText",))
+                text = str(text) if text is not None else ""
+                if text.startswith("手势"):
+                    return child
+                nested = self._find_menu_item(child)
+                if nested is not None:
+                    return nested
+        except Exception:
+            pass
+        return None
+
+    def _remove_duplicate_menu_items(self, root, keep):
+        """Remove stale menu items left by an older plugin reload."""
+        if root is None:
+            return
+        try:
+            count = _number(_call_first(root, ("getChildCount",)))
+            for index in range(count - 1, -1, -1):
+                child = _call_first(root, ("getChildAt",), index)
+                if child is None or child is keep:
+                    continue
+                text = _call_first(_call_first(child, ("getTextView",)), ("getText",))
+                text = str(text) if text is not None else ""
+                if text.startswith("手势"):
+                    parent = _call_first(child, ("getParent",))
+                    _call_first(parent, ("removeView",), child)
+                    continue
+                self._remove_duplicate_menu_items(child, keep)
+        except Exception:
+            pass
+
+    def get_container(self):
+        if self.photo_viewer is None:
+            return None
+        for field_name in ("containerView", "windowView"):
+            value = get_private_field(self.photo_viewer, field_name)
+            if value is not None:
+                return value
+        return None
+
+    def get_overlay_parent(self):
+        if self.photo_viewer is None:
+            return None
+        for field_name in ("containerView", "windowView"):
+            try:
+                value = get_private_field(self.photo_viewer, field_name)
+            except Exception:
+                value = None
+            if value is not None:
+                return value
+        return None
+
+    def schedule_ui(self, delay_ms):
+        run_on_ui_thread(self.ensure_ui, delay_ms)
+
+    def display_density(self):
+        try:
+            context = self.get_container().getContext()
+            return float(context.getResources().getDisplayMetrics().density)
+        except Exception:
+            return 2.0
+
+    def update_toggle_button(self):
+        """Keep the menu item label and checkbox synchronized with the setting."""
+        def update():
+            text = "手势 " + ("ON" if self.enabled else "OFF")
+            if self.menu_toggle is not None:
+                _call_first(self.menu_toggle, ("setText",), text)
+                _call_first(self.menu_toggle, ("setSubtext",), "左右拖动进度")
+                _call_first(self.menu_toggle, ("setChecked",), self.enabled)
+
+        run_on_ui_thread(update)
+
+    def show_preview(self, position_ms, duration_ms):
+        """Show the target time while the user is dragging."""
+        self.ensure_ui()
+        if self.preview is None:
+            return
+
+        def update():
+            if self.preview is None:
+                return
+            text = self.format_time(position_ms)
+            if duration_ms > 0:
+                text += " / " + self.format_time(duration_ms)
+            self.preview.setText(text)
+            self.preview.setVisibility(0)
+            self.preview.bringToFront()
+
+        run_on_ui_thread(update)
+
+    def schedule_hide_preview(self):
+        """Hide the preview after the drag ends without hiding a newer drag."""
+        self.preview_generation += 1
+        generation = self.preview_generation
+
+        def hide():
+            if generation == self.preview_generation:
+                self.hide_preview()
+
+        run_on_ui_thread(hide, 700)
+
+    def hide_preview(self):
+        """Hide the time preview on the UI thread."""
+        if self.preview is None:
+            return
+
+        def update():
+            if self.preview is not None:
+                self.preview.setVisibility(8)
+
+        run_on_ui_thread(update)
+
+    def remove_ui(self):
+        """Remove plugin-owned views when the plugin is unloaded."""
+        for view in (self.preview, self.menu_toggle):
+            try:
+                parent = view.getParent()
+                if parent is not None:
+                    parent.removeView(view)
+            except Exception:
+                pass
+        self.preview = None
+        self.menu_toggle = None
+
+    @staticmethod
+    def format_time(milliseconds):
+        """Format a millisecond timestamp as m:ss or h:mm:ss."""
+        seconds = max(0, int(milliseconds) // 1000)
+        hours = seconds // 3600
+        minutes = (seconds % 3600) // 60
+        secs = seconds % 60
+        if hours > 0:
+            return "%d:%02d:%02d" % (hours, minutes, secs)
+        return "%02d:%02d" % (minutes, secs)
+
+    def gesture_width(self):
+        """Use the video container width for gesture-to-time scaling."""
+        if self.photo_viewer is None:
+            return 1080
+        for field_name in ("containerView", "windowView", "videoPlayerControlFrameLayout"):
+            try:
+                view = get_private_field(self.photo_viewer, field_name)
+            except Exception:
+                view = None
+            width = _number(_call_first(view, ("getWidth",)))
+            if width > 0:
+                return width
+        width = _number(_call_first(self.photo_viewer, ("getContainerViewWidth",)))
+        return width if width > 0 else 1080
+
+    def touch_slop_px(self):
+        """Scale the horizontal drag threshold with device density."""
+        try:
+            context = _call_first(self.photo_viewer, ("getParentActivity", "getActivity"))
+            metrics = context.getResources().getDisplayMetrics()
+            return int(MIN_DRAG_SLOP_DP * float(metrics.density))
+        except Exception:
+            return MIN_DRAG_SLOP_DP * 2
+
+    @staticmethod
+    def monotonic():
+        import time
+
+        return time.monotonic()
+
+    def reset_drag(self):
+        """Reset per-gesture state so the next touch starts cleanly."""
+        self.active_pointer_id = -1
+        self.down_x = 0.0
+        self.down_y = 0.0
+        self.drag_started = False
+        self.base_position_ms = 0
+        self.last_seek_at = 0.0
