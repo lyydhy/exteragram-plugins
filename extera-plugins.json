@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "lyydhy Plugins",
+  "description": "Public exteraGram plugins by lyydhy.",
+  "author": "lyydhy",
+  "homepage": "https://github.com/lyydhy/exteragram-plugins",
+  "plugins": [
+    {
+      "id": "video_gesture_seek",
+      "name": "Video Gesture Seek",
+      "description": "Swipe horizontally on a fullscreen video to continuously scrub its playback position",
+      "version": "0.2.0",
+      "author": "lyydhy",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "requirements": [],
+      "category": "media",
+      "updated_at": "2026-12-27T05:14:30Z",
+      "file": "plugins/video_gesture_seek/video_gesture_seek.plugin",
+      "sha256": "efed83449a143f06d9ed5c23c78864190d0a2b44a732ff1672844c9faf91e8b7",
+      "size": 21819
+    }
+  ]
+}
